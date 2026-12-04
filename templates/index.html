@@ -18,7 +18,14 @@
   .card { background:#fff; border-radius:10px; padding:16px 18px;
           box-shadow:0 1px 3px rgba(20,40,80,.12); }
   .card h2 { margin:0 0 12px; font-size:15px; color:#10233f;
-             border-bottom:1px solid #e6eaf2; padding-bottom:8px; }
+             border-bottom:1px solid #e6eaf2; padding-bottom:8px;
+             display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .sync { margin-left:auto; display:inline-flex; align-items:center; gap:6px;
+          font-size:12px; font-weight:400; color:#5b6b85; }
+  .sync .dot { width:9px; height:9px; border-radius:50%; background:#9aa7bd;
+               display:inline-block; }
+  .sync .dot.live { background:#1b7f3a; box-shadow:0 0 0 3px rgba(27,127,58,.15); }
+  .sync .dot.err  { background:#b3261e; box-shadow:0 0 0 3px rgba(179,38,30,.15); }
   .stats { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
   .stat { flex:1 1 120px; background:#f0f4fb; border-radius:8px; padding:10px 12px;
           text-align:center; }
@@ -46,11 +53,16 @@
   button.secondary { background:#5b6b85; }
   button.warn { background:#d18b00; }
   button.danger { background:#b3261e; }
-  button:disabled { background:#9aa7bd; cursor:not-allowed; }
-  .flash { padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px; }
+  button.ghost { background:#eef2f9; color:#33415c; border:1px solid #c6cedd;
+                 padding:4px 10px; font-size:12px; }
+  button:disabled { background:#9aa7bd !important; cursor:not-allowed; }
+  .flash { padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px;
+           display:flex; gap:10px; align-items:flex-start; }
   .flash.ok    { background:#e3f4e8; color:#155f2c; border:1px solid #9ed6ad; }
   .flash.error { background:#fbe9e7; color:#8a1c15; border:1px solid #eab3ae; }
   .flash.warn  { background:#fff4df; color:#7a5200; border:1px solid #eccb8a; }
+  .flash .close { margin-left:auto; background:transparent; color:inherit;
+                  border:none; padding:0 2px; font-size:15px; line-height:1; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
   th,td { border-bottom:1px solid #eceff5; padding:6px 8px; text-align:left; }
   th { color:#5b6b85; font-weight:600; }
@@ -65,7 +77,11 @@
   .badge { font-size:11px; padding:2px 7px; border-radius:10px; }
   .badge.on { background:#fde9c8; color:#7a5200; }
   .badge.off { background:#e6eaf2; color:#5b6b85; }
+  .gen-badge { font-size:11px; padding:2px 7px; border-radius:10px;
+               background:#e8eefc; color:#274690; font-weight:600; }
   .row-gap { margin-top:14px; }
+  .switching-note { display:none; font-size:12px; color:#7a5200; margin-top:8px; }
+  .switching-note.show { display:block; }
 </style>
 </head>
 <body>
@@ -75,6 +91,7 @@
 </header>
 <main>
   <section>
+    <div id="notice-box"></div>
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for cat, m in messages %}
         <div class="flash {{ cat }}">{{ m }}</div>
@@ -82,13 +99,21 @@
     {% endwith %}
 
     <div class="card">
-      <h2>统计面板</h2>
+      <h2>统计面板
+        <span class="gen-badge" id="gen-badge" title="当前生效卷的代际；复位/载入样例成功后 +1">
+          第 {{ s.volume.generation }} 代 · {{ s.volume.kind }}
+        </span>
+        <span class="sync">
+          <span class="dot" id="sync-dot"></span><span id="sync-text">连接状态检测中…</span>
+          <button type="button" class="ghost" id="manual-refresh">刷新状态</button>
+        </span>
+      </h2>
       <div class="stats">
-        <div class="stat"><div class="n">{{ s.stats.host_writes }}</div><div class="l">主机写页数</div></div>
-        <div class="stat"><div class="n">{{ s.stats.relocation_writes }}</div><div class="l">搬迁写页数</div></div>
-        <div class="stat"><div class="n">{{ s.stats.total_erases }}</div><div class="l">总擦除次数</div></div>
-        <div class="stat"><div class="n">{{ s.stats.free_pages }}</div><div class="l">当前空白页</div></div>
-        <div class="stat"><div class="n">{{ s.stats.free_pages_outside_reclaim }}</div><div class="l">回收块外空白页</div></div>
+        <div class="stat"><div class="n" id="stat-host">{{ s.stats.host_writes }}</div><div class="l">主机写页数</div></div>
+        <div class="stat"><div class="n" id="stat-reloc">{{ s.stats.relocation_writes }}</div><div class="l">搬迁写页数</div></div>
+        <div class="stat"><div class="n" id="stat-erase">{{ s.stats.total_erases }}</div><div class="l">总擦除次数</div></div>
+        <div class="stat"><div class="n" id="stat-free">{{ s.stats.free_pages }}</div><div class="l">当前空白页</div></div>
+        <div class="stat"><div class="n" id="stat-free-out">{{ s.stats.free_pages_outside_reclaim }}</div><div class="l">回收块外空白页</div></div>
       </div>
       <h2>物理页状态
         {% if s.gc.active %}
@@ -124,7 +149,8 @@
       <p class="muted row-gap">颜色：<span style="color:var(--free)">● 空白 FREE</span> ｜
         <span style="color:var(--valid)">● 有效 VALID</span> ｜
         <span style="color:var(--invalid)">● 失效 INVALID</span>。
-        橙色边框为当前回收块；回收中的搬迁与新写都只使用该块之外的空白页。</p>
+        橙色边框为当前回收块；回收中的搬迁与新写都只使用该块之外的空白页。
+        多个标签页同时打开时，任一标签页复位/载入样例后，其他标签页会自动同步到同一份完整新卷。</p>
     </div>
 
     <div class="card row-gap">
@@ -145,13 +171,13 @@
   <aside>
     <div class="card">
       <h2>主机读写</h2>
-      <form class="inline" method="post" action="/write">
-        <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
-        <input type="text" name="content" required placeholder="页内容（文本）">
+      <form class="inline js-form" data-kind="write" method="post" action="/write">
+        <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15" autocomplete="off">
+        <input type="text" name="content" required placeholder="页内容（文本）" autocomplete="off">
         <button type="submit">写入</button>
       </form>
-      <form class="inline row-gap" method="post" action="/read">
-        <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
+      <form class="inline row-gap js-form" data-kind="read" method="post" action="/read">
+        <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15" autocomplete="off">
         <button type="submit" class="secondary">读回内容</button>
       </form>
       <p class="muted row-gap">写入采用 out-of-place 更新：新内容落入空白页，旧物理页立即标记失效；被拒绝的写入不会改动任何原值。</p>
@@ -170,7 +196,7 @@
           当前空闲，点击后自动挑选含失效页最多的块。
         {% endif %}
       </p>
-      <form class="inline" method="post" action="/gc">
+      <form class="inline js-form" data-kind="gc" method="post" action="/gc">
         <button type="submit" class="warn">
           {{ '推进一步回收' if s.gc.active else '开始回收（一步）' }}
         </button>
@@ -180,16 +206,21 @@
 
     <div class="card row-gap">
       <h2>演练样例 / 复位</h2>
-      <form class="inline" method="post" action="/demo/1">
+      <form class="inline js-form switch-form" data-kind="demo" data-default-msg="已载入演练样例 1"
+            method="post" action="/demo/1">
         <button type="submit" class="secondary">载入样例1：全失效块</button>
       </form>
-      <form class="inline row-gap" method="post" action="/demo/2">
+      <form class="inline row-gap js-form switch-form" data-kind="demo" data-default-msg="已载入演练样例 2"
+            method="post" action="/demo/2">
         <button type="submit" class="secondary">载入样例2：混合块搬迁</button>
       </form>
-      <form class="inline row-gap" method="post" action="/reset"
-            onsubmit="return confirm('确认复位整个虚拟卷？');">
+      <form class="inline row-gap js-form switch-form" data-kind="reset"
+            data-confirm="确认复位整个虚拟卷？复位是原子切换：若切换失败会保留当前卷与回收进度。"
+            data-default-msg="已复位为空白卷" method="post" action="/reset">
         <button type="submit" class="danger">复位为空白卷</button>
       </form>
+      <p class="switching-note" id="switching-note">正在原子切换卷，完成前请勿关闭页面…</p>
+      <p class="muted row-gap">复位与样例载入都是「整卷事务切换」：新卷完整提交前，当前卷（含未完成回收进度）始终可用；切换成功后所有读写与回收都使用新卷，重启后亦然。</p>
     </div>
 
     <div class="card row-gap">
@@ -206,5 +237,176 @@
     </div>
   </aside>
 </main>
+
+<script>
+(function () {
+  "use strict";
+  var noticeBox = document.getElementById("notice-box");
+  var syncDot = document.getElementById("sync-dot");
+  var syncText = document.getElementById("sync-text");
+  var switchingNote = document.getElementById("switching-note");
+  var inFlight = false;
+  var lastFingerprint = null;
+  var pollTimer = null;
+
+  function showBanner(cat, msg) {
+    var div = document.createElement("div");
+    div.className = "flash " + (cat === "warn" ? "warn" : cat === "error" ? "error" : "ok");
+    var span = document.createElement("span");
+    span.textContent = msg;
+    var close = document.createElement("button");
+    close.type = "button";
+    close.className = "close";
+    close.setAttribute("aria-label", "关闭提示");
+    close.textContent = "×";
+    close.addEventListener("click", function () { div.remove(); });
+    div.appendChild(span);
+    div.appendChild(close);
+    noticeBox.appendChild(div);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // 页面加载时消费上一个 AJAX 动作留下的提示
+  try {
+    var saved = sessionStorage.getItem("flash-notice");
+    if (saved) {
+      sessionStorage.removeItem("flash-notice");
+      var n = JSON.parse(saved);
+      showBanner(n.cat || "ok", n.msg || "操作完成");
+    }
+  } catch (e) { /* 忽略损坏的存储 */ }
+
+  function setSync(kind, text) {
+    syncDot.className = "dot " + (kind === "live" ? "live" : kind === "err" ? "err" : "");
+    syncText.textContent = text;
+  }
+
+  function fingerprint(s) {
+    return JSON.stringify([
+      s.volume && s.volume.generation,
+      s.stats,
+      s.gc,
+      s.lpns.map(function (l) { return [l.lpn, l.ppn, l.content]; }),
+      s.blocks.map(function (b) {
+        return [b.erases, b.pages.map(function (p) {
+          return [p.ppn, p.state, p.lpn];
+        })];
+      })
+    ]);
+  }
+
+  function userIsEditing() {
+    var el = document.activeElement;
+    return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") &&
+           el.type !== "button" && el.type !== "submit";
+  }
+
+  function poll() {
+    fetch("/api/state", { headers: { "Accept": "application/json" }, cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.ok || !j.state) { throw new Error("bad state payload"); }
+        var s = j.state;
+        var fp = fingerprint(s);
+        var hhmmss = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        setSync("live", "已同步 " + hhmmss + " · 第 " + (s.volume && s.volume.generation) + " 代卷");
+        if (lastFingerprint === null) {
+          lastFingerprint = fp;
+          return;
+        }
+        if (fp !== lastFingerprint) {
+          // 本页自己的动作正在等响应时，由动作回调负责跳转
+          if (inFlight) { lastFingerprint = fp; return; }
+          // 用户正在表单里输入时不强制刷新，避免打断输入；仅更新基线
+          if (userIsEditing()) {
+            lastFingerprint = fp;
+            setSync("live", "检测到其他标签页更新，完成输入后可点“刷新状态”");
+            return;
+          }
+          // 状态来自一份完整快照，直接整页渲染最新卷
+          window.location.reload();
+        }
+      })
+      .catch(function () {
+        setSync("err", "状态获取失败，将自动重试…");
+      });
+  }
+
+  document.getElementById("manual-refresh").addEventListener("click", function () {
+    window.location.reload();
+  });
+
+  document.querySelectorAll("form.js-form").forEach(function (form) {
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var kind = form.getAttribute("data-kind");
+      if (form.dataset.confirm && !window.confirm(form.dataset.confirm)) {
+        return;
+      }
+      if (inFlight) { return; }
+      inFlight = true;
+      var btn = form.querySelector("button[type=submit]");
+      var originalText = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "处理中…"; }
+      if (kind === "reset" || kind === "demo") {
+        switchingNote.classList.add("show");
+        document.querySelectorAll("form.switch-form button[type=submit]")
+          .forEach(function (b) { b.disabled = true; });
+      }
+
+      fetch(form.action, {
+        method: "POST",
+        body: new FormData(form),
+        headers: { "Accept": "application/json" }
+      })
+        .then(function (resp) {
+          return resp.json().catch(function () { return null; }).then(function (data) {
+            return { ok: resp.ok, status: resp.status, data: data };
+          });
+        })
+        .then(function (r) {
+          var data = r.data || {};
+          if (r.ok && data.ok) {
+            var msg = data.message ||
+                      (data.info && data.info.message) ||
+                      form.dataset.defaultMsg || "操作完成";
+            try {
+              sessionStorage.setItem("flash-notice",
+                JSON.stringify({ cat: "ok", msg: msg }));
+            } catch (e) { /* 隐私模式等场景下退化为当场提示 */ }
+            window.location.reload();
+            return;
+          }
+          var errMsg = data.error || ("操作失败（HTTP " + r.status + "）");
+          if (kind === "reset" || kind === "demo") {
+            // 切换失败：服务端事务已回滚，刷新后看到的是保留下来的原卷
+            try {
+              sessionStorage.setItem("flash-notice", JSON.stringify({
+                cat: "error",
+                msg: errMsg + "（新卷未生效，当前仍是切换前的完整卷与回收进度）"
+              }));
+            } catch (e) { /* ignore */ }
+            window.location.reload();
+            return;
+          }
+          showBanner("error", errMsg);
+          inFlight = false;
+          if (btn) { btn.disabled = false; btn.textContent = originalText; }
+          if (kind === "read") { /* 读操作不改变状态，保留输入 */ }
+        })
+        .catch(function (err) {
+          showBanner("error", "网络请求失败：" + err + "；正在刷新页面以核对卷状态…");
+          setTimeout(function () { window.location.reload(); }, 900);
+        });
+    });
+  });
+
+  poll();
+  pollTimer = setInterval(poll, 2500);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { poll(); }
+  });
+})();
+</script>
 </body>
 </html>

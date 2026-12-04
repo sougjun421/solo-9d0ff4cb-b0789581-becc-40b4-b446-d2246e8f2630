@@ -33,6 +33,28 @@ def create_app(db_path: str | None = None) -> Flask:
 
     write_lock = threading.Lock()
 
+    @app.after_request
+    def _no_store_live_state(resp):
+        # 控制台与状态接口始终取最新已提交快照，禁止浏览器启发式缓存
+        if request.path in ("/", "/api/state"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.errorhandler(500)
+    def _internal_error(exc):
+        # 切换事务失败时存储层已回滚、原卷保留；这里保证 JSON 客户端
+        # （网页 fetch / demo 脚本）拿到可解析的错误而不是 HTML 500 页。
+        original = getattr(exc, "original_exception", exc)
+        if _wants_json():
+            return (
+                jsonify({"ok": False, "error": f"服务器内部错误：{original}（原卷已保留）"}),
+                500,
+            )
+        from flask import flash
+
+        flash(f"服务器内部错误：{original}（切换已回滚，原卷保留）", "error")
+        return redirect(url_for("index"))
+
     def _lpn_from_form() -> int:
         try:
             return int(request.form["lpn"])
@@ -114,27 +136,33 @@ def create_app(db_path: str | None = None) -> Flask:
     @app.route("/reset", methods=["POST"])
     def reset():
         with write_lock:
-            storage.reset()
+            try:
+                info = storage.reset()
+            except FlashError as exc:
+                return _handle_error(exc)
         if request.headers.get("Accept") == "application/json":
-            return jsonify({"ok": True})
+            return jsonify({"ok": True, "info": info, "message": info["message"]})
         from flask import flash
 
-        flash("已复位为空白卷", "ok")
+        flash("已复位为空白卷（原子切换完成）", "ok")
         return redirect(url_for("index"))
 
     @app.route("/demo/<int:demo_id>", methods=["POST"])
     def demo(demo_id: int):
         with write_lock:
-            if demo_id == 1:
-                storage.seed_demo_1()
-                msg = "已载入演练样例 1：B0、B1 为全失效块，可连续点击回收观察整块擦除"
-            elif demo_id == 2:
-                storage.seed_demo_2()
-                msg = "已载入演练样例 2：B0 混合 2 失效页 + 2 有效页，逐页回收可观察搬迁"
-            else:
-                return _handle_error(FlashError("未知演练样例"))
+            try:
+                if demo_id == 1:
+                    info = storage.seed_demo_1()
+                    msg = "已载入演练样例 1：B0、B1 为全失效块，可连续点击回收观察整块擦除"
+                elif demo_id == 2:
+                    info = storage.seed_demo_2()
+                    msg = "已载入演练样例 2：B0 混合 2 失效页 + 2 有效页，逐页回收可观察搬迁"
+                else:
+                    return _handle_error(FlashError("未知演练样例"))
+            except FlashError as exc:
+                return _handle_error(exc)
         if request.headers.get("Accept") == "application/json":
-            return jsonify({"ok": True, "message": msg})
+            return jsonify({"ok": True, "info": info, "message": msg})
         from flask import flash
 
         flash(msg, "ok")

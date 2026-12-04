@@ -5,7 +5,10 @@
 """
 import os
 import tempfile
+import threading
+import time
 import unittest
+from collections import Counter
 
 try:
     from flask import Flask  # noqa: F401
@@ -271,6 +274,183 @@ class StorageCase(unittest.TestCase):
         info = self.st.write_host(10, "now-ok")
         self.assertTrue(info["accepted"])
         self.assertEqual(self.st.read_page(10)["content"], "now-ok")
+
+    # 12. 原子切换中途报错：事务回滚，旧卷（含 GC 进度/计数）完整保留 ------
+    def test_12_switch_failure_preserves_old_volume_and_gc(self):
+        self.st.seed_demo_2()
+        self.st.gc_step()  # 选 B0 + 跳过 PPN0
+        self.st.gc_step()  # 跳过 PPN1
+        self.st.gc_step()  # 搬迁 LPN2，next_off=3，relocation=1
+
+        orig = FlashStorage._write_host_c
+        calls = {"n": 0}
+
+        def boom(self, c, lpn, content, *, commit):
+            calls["n"] += 1
+            if calls["n"] == 7:  # 在建样例事务中途注入错误
+                raise RuntimeError("injected switch failure")
+            return orig(self, c, lpn, content, commit=commit)
+
+        FlashStorage._write_host_c = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                self.st.switch_volume("demo1")
+        finally:
+            FlashStorage._write_host_c = orig
+
+        # 新卷未生效：仍是第 2 代 demo2，原回收进度与计数都在
+        s = self._state()
+        self.assertEqual(s["volume"]["generation"], 2)
+        self.assertEqual(s["volume"]["kind"], "demo2")
+        self.assertTrue(s["gc"]["active"])
+        self.assertEqual(s["gc"]["block_id"], 0)
+        self.assertEqual(s["gc"]["next_off"], 3)
+        self.assertEqual(s["stats"]["host_writes"], 18)
+        self.assertEqual(s["stats"]["relocation_writes"], 1)
+        self.assertEqual(self._page(0)["state"], INVALID)
+        self.assertEqual(self._page(2)["state"], INVALID)  # LPN2 已搬迁的旧页
+        self.assertEqual(self._page(3)["state"], VALID)
+
+        # 连接在回滚后仍可继续原回收流程
+        r = self.st.gc_step()
+        self.assertEqual(r["action"], "relocated")
+        self.assertEqual(r["lpn"], 3)
+        r = self.st.gc_step()
+        self.assertEqual(r["action"], "erased")
+        self.assertEqual(self.st.read_page(3)["content"], "v3")
+
+    # 13. 切换成功后新卷持久化；重新打开（重启）仍是新卷；复位进入新一代 ----
+    def test_13_successful_switch_persists_across_restart(self):
+        self.assertEqual(self._state()["volume"]["generation"], 1)
+        self.assertEqual(self._state()["volume"]["kind"], "blank")
+
+        info = self.st.seed_demo_2()
+        self.assertEqual(info["generation"], 2)
+        self.assertEqual(self._state()["volume"]["kind"], "demo2")
+        self.st.close()
+
+        st2 = FlashStorage(self.db)  # 模拟进程重启
+        try:
+            s2 = st2.state()
+            self.assertEqual(s2["volume"]["generation"], 2)
+            self.assertEqual(s2["volume"]["kind"], "demo2")
+            self.assertEqual(st2.read_page(0)["content"], "v0-new")
+
+            info = st2.reset()
+            self.assertEqual(info["generation"], 3)
+            s3 = st2.state()
+            self.assertEqual(s3["volume"]["generation"], 3)
+            self.assertEqual(s3["volume"]["kind"], "blank")
+            self.assertEqual(s3["stats"]["host_writes"], 0)
+            self.assertEqual(s3["stats"]["relocation_writes"], 0)
+            self.assertEqual(s3["stats"]["total_erases"], 0)
+            self.assertEqual(s3["stats"]["free_pages"], TOTAL_PAGES)
+            self.assertFalse(s3["gc"]["active"])
+            self.assertEqual(len(s3["mappings"]), 0)
+            for b in s3["blocks"]:
+                self.assertEqual(b["erases"], 0)
+                for p in b["pages"]:
+                    self.assertEqual(p["state"], FREE)
+        finally:
+            st2.close()
+
+    # 14. 并发读 vs 反复切换：每次快照都必须是自洽的完整卷 ------------------
+    def test_14_concurrent_snapshot_reads_during_switches(self):
+        self.st.seed_demo_2()
+        errors: list[str] = []
+        stop = threading.Event()
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    s = self.st.state()  # 独立快照连接
+                    cnt = Counter(p["state"] for b in s["blocks"] for p in b["pages"])
+                    self.assertEqual(s["stats"]["free_pages"], cnt[FREE])
+                    page_by_ppn = {p["ppn"]: p for b in s["blocks"] for p in b["pages"]}
+                    for l in s["lpns"]:
+                        if l["ppn"] is not None:
+                            p = page_by_ppn[l["ppn"]]
+                            self.assertEqual(p["state"], VALID)
+                            self.assertEqual(p["lpn"], l["lpn"])
+                            self.assertEqual(p["content"], l["content"])
+                    if s["gc"]["active"]:
+                        self.assertIn(s["gc"]["block_id"], range(BLOCK_COUNT))
+                        self.assertGreaterEqual(s["gc"]["next_off"], 0)
+                        self.assertLessEqual(s["gc"]["next_off"], PAGES_PER_BLOCK)
+                    self.assertIn(
+                        s["volume"]["kind"],
+                        ("blank", "demo1", "demo2", "legacy"),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(repr(exc))
+                    stop.set()
+                    return
+                time.sleep(0.002)  # 模拟浏览器轮询节奏，避免无意义的线程风暴
+
+        readers = [threading.Thread(target=reader, daemon=True) for _ in range(5)]
+        for t in readers:
+            t.start()
+
+        kinds = ["blank", "demo1", "demo2", "demo1", "blank", "demo2"]
+        for i in range(50):
+            self.st.switch_volume(kinds[i % len(kinds)])
+            if stop.is_set():
+                break
+        stop.set()
+        for t in readers:
+            t.join(timeout=15)
+        self.assertEqual(errors, [], f"并发读取发现不一致：{errors[:3]}")
+
+    # 15. 切换期间并发 read_page：要么读到某份完整卷上的合法值，要么报
+    #     “未写入”业务错误，绝不能抛 NoneType/游标等底层异常或返回错位页
+    def test_15_concurrent_read_page_during_switch(self):
+        self.st.seed_demo_2()
+        errors: list[str] = []
+        stop = threading.Event()
+
+        def reader(thread_lpn: int):
+            while not stop.is_set():
+                try:
+                    r = self.st.read_page(thread_lpn)
+                    if not (0 <= r["ppn"] < TOTAL_PAGES) or not isinstance(r["content"], str):
+                        errors.append(f"bad read result {r!r}")
+                        stop.set()
+                        return
+                except FlashError:
+                    # 切换到 blank 后该 LPN 可能已无映射：业务报错可以接受
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(repr(exc))
+                    stop.set()
+                    return
+
+        readers = [
+            threading.Thread(target=reader, args=(lpn,), daemon=True)
+            for lpn in (0, 3, 7, 15)
+        ]
+        for t in readers:
+            t.start()
+        for i in range(60):
+            self.st.switch_volume("demo2" if i % 2 else "blank")
+            if stop.is_set():
+                break
+        stop.set()
+        for t in readers:
+            t.join(timeout=15)
+        self.assertEqual(errors, [], f"并发读页异常：{errors[:3]}")
+
+        # 切换风暴结束后，最终卷上所有已映射 LPN 的读值必须与状态快照一致
+        final = self._state()
+        kind = final["volume"]["kind"]
+        if kind == "demo2":
+            for lpn in range(LPN_COUNT):
+                self.assertEqual(
+                    self.st.read_page(lpn)["content"], final["lpns"][lpn]["content"]
+                )
+        else:
+            self.assertEqual(kind, "blank")
+            with self.assertRaises(FlashError):
+                self.st.read_page(0)
 
 
 @unittest.skipUnless(HAVE_FLASK, "环境未安装 Flask，跳过 HTTP 层测试")
