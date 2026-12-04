@@ -1,0 +1,15 @@
+services:
+  flash-ssd:
+    build: .
+    image: virtual-flash-ssd:latest
+    container_name: virtual-flash-ssd
+    ports:
+      - "5000:5000"
+    environment:
+      FLASH_DB: /data/flash.db
+    volumes:
+      - flash-data:/data
+    restart: unless-stopped
+
+volumes:
+  flash-data:

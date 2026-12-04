@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>虚拟闪存卷 · SSD 回收模拟器</title>
+<style>
+  :root { --free:#1b7f3a; --valid:#1f5fbf; --invalid:#b3261e; --bg:#f4f6fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         background:var(--bg); color:#1d2433; }
+  header { background:#10233f; color:#fff; padding:16px 24px; }
+  header h1 { margin:0; font-size:20px; }
+  header p  { margin:6px 0 0; font-size:13px; color:#b9c6dd; }
+  main { max-width:1180px; margin:0 auto; padding:20px; display:grid;
+         grid-template-columns: 1fr 360px; gap:18px; }
+  @media (max-width:980px){ main{ grid-template-columns:1fr; } }
+  .card { background:#fff; border-radius:10px; padding:16px 18px;
+          box-shadow:0 1px 3px rgba(20,40,80,.12); }
+  .card h2 { margin:0 0 12px; font-size:15px; color:#10233f;
+             border-bottom:1px solid #e6eaf2; padding-bottom:8px; }
+  .stats { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
+  .stat { flex:1 1 120px; background:#f0f4fb; border-radius:8px; padding:10px 12px;
+          text-align:center; }
+  .stat .n { font-size:22px; font-weight:700; color:#10233f; }
+  .stat .l { font-size:12px; color:#5b6b85; margin-top:2px; }
+  .blocks { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+  @media (max-width:640px){ .blocks{ grid-template-columns:repeat(2,1fr);} }
+  .block { border:2px solid #d8deea; border-radius:8px; padding:10px; }
+  .block.reclaim { border-color:#d18b00; background:#fff8ec; }
+  .block h3 { margin:0 0 8px; font-size:13px; display:flex; justify-content:space-between; }
+  .page { display:flex; align-items:center; gap:8px; border-radius:6px;
+          padding:6px 8px; margin-bottom:5px; font-size:12px; color:#fff; }
+  .page.FREE    { background:var(--free); }
+  .page.VALID   { background:var(--valid); }
+  .page.INVALID { background:var(--invalid); }
+  .page .ppn { font-weight:700; min-width:42px; }
+  .page .meta { opacity:.92; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .page .cursor { margin-left:auto; font-weight:700; }
+  form.inline { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input,select,button { font:inherit; padding:7px 10px; border-radius:6px;
+                        border:1px solid #c6cedd; }
+  input[type=number]{ width:88px; }
+  input[type=text]{ flex:1 1 220px; }
+  button { cursor:pointer; border:none; background:#1f5fbf; color:#fff; }
+  button.secondary { background:#5b6b85; }
+  button.warn { background:#d18b00; }
+  button.danger { background:#b3261e; }
+  button:disabled { background:#9aa7bd; cursor:not-allowed; }
+  .flash { padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px; }
+  .flash.ok    { background:#e3f4e8; color:#155f2c; border:1px solid #9ed6ad; }
+  .flash.error { background:#fbe9e7; color:#8a1c15; border:1px solid #eab3ae; }
+  .flash.warn  { background:#fff4df; color:#7a5200; border:1px solid #eccb8a; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { border-bottom:1px solid #eceff5; padding:6px 8px; text-align:left; }
+  th { color:#5b6b85; font-weight:600; }
+  td.content { max-width:180px; overflow:hidden; text-overflow:ellipsis;
+               white-space:nowrap; }
+  .log { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11.5px;
+         padding:5px 0; border-bottom:1px dashed #e6eaf2; display:flex; gap:8px; }
+  .log .ts { color:#8a96ab; }
+  .log .kind { font-weight:700; min-width:96px; }
+  .log .msg { color:#2b3648; }
+  .muted { color:#5b6b85; font-size:12px; }
+  .badge { font-size:11px; padding:2px 7px; border-radius:10px; }
+  .badge.on { background:#fde9c8; color:#7a5200; }
+  .badge.off { background:#e6eaf2; color:#5b6b85; }
+  .row-gap { margin-top:14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>虚拟闪存卷 · SSD 在线回收（GC）模拟器</h1>
+  <p>6 个擦除块 × 每块 4 页 = 24 个物理页 ｜ 16 个逻辑页 ｜ 写过的物理页仅在整块擦除后复用 ｜ 平时至少保留 {{ s.geometry.free_floor }} 个空白页</p>
+</header>
+<main>
+  <section>
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for cat, m in messages %}
+        <div class="flash {{ cat }}">{{ m }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <div class="card">
+      <h2>统计面板</h2>
+      <div class="stats">
+        <div class="stat"><div class="n">{{ s.stats.host_writes }}</div><div class="l">主机写页数</div></div>
+        <div class="stat"><div class="n">{{ s.stats.relocation_writes }}</div><div class="l">搬迁写页数</div></div>
+        <div class="stat"><div class="n">{{ s.stats.total_erases }}</div><div class="l">总擦除次数</div></div>
+        <div class="stat"><div class="n">{{ s.stats.free_pages }}</div><div class="l">当前空白页</div></div>
+        <div class="stat"><div class="n">{{ s.stats.free_pages_outside_reclaim }}</div><div class="l">回收块外空白页</div></div>
+      </div>
+      <h2>物理页状态
+        {% if s.gc.active %}
+          <span class="badge on">回收中：块 B{{ s.gc.block_id }}，
+            {% if s.gc.next_off >= 4 %}4 页已处理完，待擦除检查
+            {% else %}下一处理位置 #{{ s.gc.next_off }}{% endif %}</span>
+        {% else %}
+          <span class="badge off">回收空闲</span>
+        {% endif %}
+      </h2>
+      <div class="blocks">
+        {% for b in s.blocks %}
+        <div class="block {% if s.gc.active and s.gc.block_id == b.block_id %}reclaim{% endif %}">
+          <h3>
+            <span>块 B{{ b.block_id }}（PPN {{ b.block_id*4 }}~{{ b.block_id*4+3 }}）</span>
+            <span>擦除 {{ b.erases }} 次</span>
+          </h3>
+          {% for p in b.pages %}
+          <div class="page {{ p.state }}">
+            <span class="ppn">P{{ p.ppn }}</span>
+            <span class="meta">
+              {% if p.state == 'VALID' %}LPN{{ p.lpn }} · “{{ p.content }}”
+              {% elif p.state == 'INVALID' %}失效{% else %}空白{% endif %}
+            </span>
+            {% if s.gc.active and s.gc.block_id == b.block_id and s.gc.next_off < 4 and s.gc.next_off == p.page_in_block %}
+              <span class="cursor">▶ 下一步</span>
+            {% endif %}
+          </div>
+          {% endfor %}
+        </div>
+        {% endfor %}
+      </div>
+      <p class="muted row-gap">颜色：<span style="color:var(--free)">● 空白 FREE</span> ｜
+        <span style="color:var(--valid)">● 有效 VALID</span> ｜
+        <span style="color:var(--invalid)">● 失效 INVALID</span>。
+        橙色边框为当前回收块；回收中的搬迁与新写都只使用该块之外的空白页。</p>
+    </div>
+
+    <div class="card row-gap">
+      <h2>逻辑页视图（读回最近成功写入的内容）</h2>
+      <table>
+        <tr><th>LPN</th><th>映射物理页</th><th>内容</th></tr>
+        {% for l in s.lpns %}
+        <tr>
+          <td>LPN{{ l.lpn }}</td>
+          <td>{{ 'P%d' % l.ppn if l.ppn is not none else '—' }}</td>
+          <td class="content">{{ l.content if l.content is not none else '（未写入）' }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h2>主机读写</h2>
+      <form class="inline" method="post" action="/write">
+        <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
+        <input type="text" name="content" required placeholder="页内容（文本）">
+        <button type="submit">写入</button>
+      </form>
+      <form class="inline row-gap" method="post" action="/read">
+        <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
+        <button type="submit" class="secondary">读回内容</button>
+      </form>
+      <p class="muted row-gap">写入采用 out-of-place 更新：新内容落入空白页，旧物理页立即标记失效；被拒绝的写入不会改动任何原值。</p>
+    </div>
+
+    <div class="card row-gap">
+      <h2>在线回收（逐页推进）</h2>
+      <p class="muted">
+        {% if s.gc.active %}
+          {% if s.gc.next_off >= 4 %}
+          正在回收 B{{ s.gc.block_id }}：4 页已处理完，下一步执行擦除检查。
+          {% else %}
+          正在回收 B{{ s.gc.block_id }}，下一处理位置 #{{ s.gc.next_off }}。
+          {% endif %}
+        {% else %}
+          当前空闲，点击后自动挑选含失效页最多的块。
+        {% endif %}
+      </p>
+      <form class="inline" method="post" action="/gc">
+        <button type="submit" class="warn">
+          {{ '推进一步回收' if s.gc.active else '开始回收（一步）' }}
+        </button>
+      </form>
+      <p class="muted row-gap">每点击一次处理一个物理页：有效页搬迁到块外空白页，失效/空白页跳过；4 页全部处理完且块内没有有效页时才允许整块擦除。</p>
+    </div>
+
+    <div class="card row-gap">
+      <h2>演练样例 / 复位</h2>
+      <form class="inline" method="post" action="/demo/1">
+        <button type="submit" class="secondary">载入样例1：全失效块</button>
+      </form>
+      <form class="inline row-gap" method="post" action="/demo/2">
+        <button type="submit" class="secondary">载入样例2：混合块搬迁</button>
+      </form>
+      <form class="inline row-gap" method="post" action="/reset"
+            onsubmit="return confirm('确认复位整个虚拟卷？');">
+        <button type="submit" class="danger">复位为空白卷</button>
+      </form>
+    </div>
+
+    <div class="card row-gap">
+      <h2>操作日志（最近 60 条）</h2>
+      {% for log in s.logs %}
+      <div class="log">
+        <span class="ts">{{ log.ts }}</span>
+        <span class="kind">{{ log.kind }}</span>
+        <span class="msg">{{ log.message }}</span>
+      </div>
+      {% else %}
+      <p class="muted">暂无日志</p>
+      {% endfor %}
+    </div>
+  </aside>
+</main>
+</body>
+</html>
